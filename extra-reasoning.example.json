@@ -6,5 +6,10 @@
     "office": {
       "Another-Model-That-Reasons": true
     }
+  },
+  "ladders": {
+    "office": {
+      "A-Template-With-A-Narrow-Ladder": ["low", "high", "xhigh"]
+    }
   }
 }

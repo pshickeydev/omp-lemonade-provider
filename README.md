@@ -120,6 +120,11 @@ LAN names):
 }
 ```
 
+The same file carries a `ladders` map — server name, then model ID, then the
+effort levels that model's chat template actually implements (see
+[Effort ladders](#effort-ladders)). `/lemonade-probe` fills it in; a model
+with no entry keeps the default ladder.
+
 A model's verdict is per server: the same model ID served by two machines with
 different builds gets probed (and can differ) on each.
 
@@ -147,9 +152,10 @@ completion request (`"What is 17*23? Think briefly then answer."`,
 appends models whose response carries `reasoning_content` to that server's
 bucket in `extra-reasoning.local.json`. Probes run sequentially with a 120 s
 budget each; cold models JIT-load on first probe and can take minutes. It also
-drops entries in a probed server's bucket for models no longer on that server
-(gone from its `/v1/models`), so the lists do not accumulate dead entries —
-it rewrites the file whenever it adds or removes something. An unreachable or
+drops entries in a probed server's reasoning bucket and its
+[`ladders`](#effort-ladders) map for models no longer on that server (gone
+from its `/v1/models`), so neither list accumulates dead entries — it
+rewrites the file whenever it adds or removes something. An unreachable or
 malformed server is reported and skipped: its bucket is neither pruned nor
 probed, so a transient failure can never wipe it. A bucket belonging to a
 server that is no longer configured in the current environment (e.g. a LAN
@@ -158,6 +164,57 @@ reported so, and kept until that server returns or you delete it by hand.
 After it reports additions,
 run `omp models refresh <provider>` (e.g. `omp models refresh
 lemonade-office`, or `lemonade` for the local server) to apply.
+
+## Effort ladders
+
+The extension advertises `low, medium, high` for every reasoner, with
+`medium` as the default. That is a guess, and llama.cpp checks it:
+`reasoning_effort` is validated against the model's **chat template**, so a
+template that implements only part of the ladder answers a request at a
+missing level with a 400:
+
+```
+reasoning_effort "medium" is not supported by the chat template,
+supported levels: low, high, xhigh
+```
+
+Verified on the office server: `Qwen4-35B-A3B-GGUF` (llamacpp recipe)
+implements exactly `low, high, xhigh` — no `medium`, no `minimal`, no `max`.
+Because `medium` was the advertised *default*, any session that left
+`--thinking` alone or picked `medium` hit that 400. Other reasoners on the
+same server accept the full ladder (`Flint-GGUF`,
+`BugTraceAI-CORE-Ultra-27B-Q6`, `Gemma-4-26B-A4B-it-GGUF`,
+`Qwen3.8-27B-Gufo` all take `low/medium/high/xhigh`), and the `gufo`-recipe
+`Qwen4-35B-A3B-Gufo` accepts `none/minimal/low/medium/high/xhigh/max` — the
+restriction is per template, not per model family, so it cannot be fixed by
+a blanket ladder.
+
+`/lemonade-probe` therefore also learns the real ladder. For every reasoning
+model on the selected server — reasoning-labeled or probe-detected — that has
+no recorded ladder yet it sends one cheap request with `reasoning_effort:
+"medium"`, `max_tokens: 16`; the rejection arrives before any tokens are
+generated. A template that names its own levels is recorded under `ladders`;
+one that accepts `medium` records nothing and keeps the default; a rejection
+that names nothing recognizable warns and also keeps the default. Recorded
+levels are ordered omp's way (`minimal, low, medium, high, xhigh, max`) and
+`off` is dropped from them: thinking-off is not a ladder rung, it rides
+`reasoningDisableMode: "none-effort"`, which lemonade accepts as
+`reasoning_effort: "none"` — verified to suppress reasoning on both Qwen4
+variants.
+
+Once a ladder is recorded, `defaultLevel` follows it onto a rung the template
+implements (`medium` when present, else `high`, else the last level), so the
+default request can never land on a missing level. In
+`omp models find lemonade-<name>`, `Qwen4-35B-A3B-GGUF` then reads
+`low,high,xhigh` while its Gufo sibling still reads `low,medium,high`.
+
+Ladder entries are pruned with the reasoning bucket: a model that leaves the
+server takes its learned ladder with it, so a model that later returns under
+a different chat template is re-probed rather than served a stale ladder.
+
+Re-run `/lemonade-probe` and refresh after re-downloading a model or changing
+a checkpoint: the ladder is a property of the template the server loaded, not
+of the model ID.
 
 ## Output cap
 
@@ -203,8 +260,11 @@ every request's cap to the room actually left
   [API keys](#api-keys-optional)) the real key replaces the placeholder on
   every request, including this extension's own discovery and probe fetches.
 - Effort levels route through OpenAI `reasoning_effort`; lemonade forwards
-  values other than `"none"` verbatim to llama.cpp, so graded effects are
-  chat-template-dependent per model.
+  values other than `"none"` verbatim to llama.cpp, which validates them
+  against the model's chat template — a level the template lacks is a 400,
+  not a silent downgrade. See [Effort ladders](#effort-ladders) for how
+  `/lemonade-probe` learns each template's real levels and why
+  `Qwen4-35B-A3B-GGUF` differs from its Gufo sibling.
 - See [Output cap](#output-cap) for how `maxTokens` is chosen and why most
   lemonade models report no cap at all.
 - Because the window follows the effective `context_length`, a model's
