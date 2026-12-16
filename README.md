@@ -122,10 +122,11 @@ LAN names):
 
 The same file carries a `ladders` map — server name, then model ID, then the
 effort levels that model's chat template actually implements (see
-[Effort ladders](#effort-ladders)), including the full canonical set when
-every level is accepted. `/lemonade-probe` probes each reasoning model once
-and records its real set; a model with no entry has never been probed and
-keeps the default ladder.
+[Effort ladders](#effort-ladders)), including the full canonical set when a
+validating template accepts every level, or the default ladder when the server
+does not validate `reasoning_effort` at all. `/lemonade-probe` probes each
+reasoning model once and records its result; a model with no entry has never
+been probed and keeps the default ladder.
 
 A model's verdict is per server: the same model ID served by two machines with
 different builds gets probed (and can differ) on each.
@@ -198,19 +199,28 @@ a blanket ladder.
 
 `/lemonade-probe` therefore also learns the real ladder. For every reasoning
 model on the selected server — reasoning-labeled or probe-detected — that has
-no recorded ladder yet it probes the canonical levels (`minimal, low, medium,
-high, xhigh, max`) with cheap `max_tokens: 16` requests, stopping early if a
-rejection names the supported set (llama.cpp's "supported levels: ...",
-the template's "Supported efforts are ...", or lemonade's "must be ..."
-enumeration). Accepted levels are recorded; when all are accepted the full
-six-level ladder is recorded, and when a template rejects levels without
-naming its set the individually accepted levels are recorded. A model whose
-probe fails for transport/auth/server reasons keeps whatever ladder was
-already recorded (or the default) and is retried on the next run. Recorded
-levels are ordered omp's way (`minimal, low, medium, high, xhigh, max`) and
-`off`/`none` is dropped from them: thinking-off is not a ladder rung, it rides
-`reasoningDisableMode: "none-effort"`, which lemonade accepts as
-`reasoning_effort: "none"` — verified to suppress reasoning on both Qwen4
+no recorded ladder yet it sends one cheap sentinel request with an invalid
+`reasoning_effort`, `max_tokens: 16`:
+
+- If the server **rejects** the sentinel and names the supported set
+  (llama.cpp's "supported levels: ...", the template's "Supported efforts
+  are ...", or lemonade's "must be ..." enumeration), that set is recorded.
+- If it rejects the sentinel without naming a set, the probe falls back to
+  the canonical levels (`minimal, low, medium, high, xhigh, max`), recording
+  the individually accepted ones and stopping early if a later rejection
+  names the set.
+- If it **accepts** the invalid sentinel, the template does not validate
+  `reasoning_effort` (it ignores the parameter), so the probe records the
+  default `low, medium, high` ladder rather than falsely advertising all six
+  levels. This is common on llama.cpp-backed models; gufo-recipe wrappers
+  validate the enum and are recorded with their real set.
+
+A model whose probe fails for transport/auth/server reasons keeps whatever
+ladder was already recorded (or the default) and is retried on the next run.
+Recorded levels are ordered omp's way (`minimal, low, medium, high, xhigh,
+max`) and `off`/`none` is dropped from them: thinking-off is not a ladder
+rung, it rides `reasoningDisableMode: "none-effort"`, which lemonade accepts
+as `reasoning_effort: "none"` — verified to suppress reasoning on both Qwen4
 variants.
 
 Once a ladder is recorded, `defaultLevel` follows it onto a rung the template

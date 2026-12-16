@@ -495,6 +495,55 @@ function completionErrorMessage(payload: unknown): string | undefined {
   return undefined;
 }
 
+interface EffortProbeResult {
+  status: number;
+  accepted: boolean;
+  errorText?: string;
+}
+
+// One cheap completion request carrying `reasoning_effort`. A 2xx response
+// with no error body means the server accepted the value; anything else
+// returns the best error text available (JSON message or plain body) so the
+// caller can parse a supported-level enumeration out of it.
+async function probeEffort(
+  server: LemonadeServer,
+  modelId: string,
+  effort: string,
+): Promise<EffortProbeResult> {
+  const response = await fetch(`${server.baseUrl}/v1/chat/completions`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(server.apiKey ? { Authorization: `Bearer ${server.apiKey}` } : {}),
+    },
+    body: JSON.stringify({
+      model: modelId,
+      messages: [{ role: "user", content: "Reply with exactly: ok" }],
+      reasoning_effort: effort,
+      max_tokens: 16,
+    }),
+    signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+  });
+  const rawText = await response.text();
+  let payload: unknown;
+  try {
+    payload = JSON.parse(rawText);
+  } catch {
+    payload = undefined;
+  }
+  const message = completionErrorMessage(payload);
+  if (response.ok && message === undefined) {
+    return { status: response.status, accepted: true };
+  }
+  const errorText =
+    message ?? (rawText.trim() !== "" ? rawText.trim() : undefined);
+  return {
+    status: response.status,
+    accepted: false,
+    ...(errorText === undefined ? {} : { errorText }),
+  };
+}
+
 export default function lemonadeProvider(pi: ExtensionAPI) {
   const warn = (message: string) => pi.logger?.warn?.(message);
   const servers: LemonadeServer[] = [
@@ -703,10 +752,13 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
         // omp's ladder (Qwen4-35B-A3B-GGUF: low, high, xhigh — no medium).
         // Advertising a level the template lacks turns every request at that
         // level into a 400, the default included, so learn the real set and
-        // record it per model. Probe each canonical level until a rejection
-        // names the full supported set; accepted levels generate at most 16
-        // tokens. Runs once per reasoning model (labeled or probe-detected);
-        // recorded ladders skip it on later runs, and `--all` re-probes them.
+        // record it per model. First send an invalid sentinel: accepting it
+        // means the template ignores reasoning_effort (no validation), so
+        // only the default ladder is safe to record; rejecting it with a
+        // named set records that set; rejecting it without one falls back to
+        // probing each canonical level. Runs once per reasoning model
+        // (labeled or probe-detected); recorded ladders skip it on later
+        // runs, and `--all` re-probes them.
         const needLadder = result.entries.filter(
           (m) =>
             isChat(m) &&
@@ -719,60 +771,63 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
             "info",
           );
           for (const model of needLadder) {
-            const accepted = new Set<EffortLevel>();
-            let listedLevels: EffortLevel[] | undefined;
+            let levels: EffortLevel[] | undefined;
+            let unvalidated = false;
             let failed: string | undefined;
-            for (const level of EFFORT_LEVELS) {
-              try {
-                const response = await fetch(`${server.baseUrl}/v1/chat/completions`, {
-                  method: "POST",
-                  headers: {
-                    "Content-Type": "application/json",
-                    ...(server.apiKey ? { Authorization: `Bearer ${server.apiKey}` } : {}),
-                  },
-                  body: JSON.stringify({
-                    model: model.id,
-                    messages: [{ role: "user", content: "Reply with exactly: ok" }],
-                    reasoning_effort: level,
-                    max_tokens: 16,
-                  }),
-                  signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
-                });
-                const rawText = await response.text();
-                let payload: unknown;
-                try {
-                  payload = JSON.parse(rawText);
-                } catch {
-                  payload = undefined;
-                }
-                const message = completionErrorMessage(payload);
-                if (response.ok && message === undefined) {
-                  accepted.add(level);
-                  continue;
-                }
-                // An unsupported level names the supported set when the
-                // template/wrapper provides one; that list is authoritative.
-                const errorText =
-                  message ?? (rawText.trim() !== "" ? rawText.trim() : undefined);
-                const named = errorText === undefined ? undefined : parseTemplateEffortLevels(errorText);
+            try {
+              const sentinel = await probeEffort(server, model.id, "__invalid_effort__");
+              if (sentinel.accepted) {
+                // The server accepts even a bogus value, so its template
+                // does not validate (or implement) reasoning_effort levels.
+                // Advertising all six would claim a ladder that does not
+                // exist; keep and cache the safe default instead.
+                levels = [...DEFAULT_EFFORTS];
+                unvalidated = true;
+              } else {
+                let named =
+                  sentinel.errorText === undefined
+                    ? undefined
+                    : parseTemplateEffortLevels(sentinel.errorText);
                 if (named !== undefined) {
-                  listedLevels = named;
-                  break;
+                  levels = named;
+                } else if (sentinel.status === 400 || sentinel.status === 422) {
+                  const accepted = new Set<EffortLevel>();
+                  for (const level of EFFORT_LEVELS) {
+                    const probe = await probeEffort(server, model.id, level);
+                    if (probe.accepted) {
+                      accepted.add(level);
+                      continue;
+                    }
+                    named =
+                      probe.errorText === undefined
+                        ? undefined
+                        : parseTemplateEffortLevels(probe.errorText);
+                    if (named !== undefined) {
+                      levels = named;
+                      break;
+                    }
+                    if (probe.status === 400 || probe.status === 422) {
+                      // Rejective status without an enumerable list: this
+                      // level alone is unsupported, keep probing the rest.
+                      continue;
+                    }
+                    // Auth, rate-limit, or server failure is not a verdict
+                    // on this level; abort the model rather than record a
+                    // partial set as the ladder.
+                    failed = `HTTP ${probe.status}`;
+                    break;
+                  }
+                  if (failed === undefined && levels === undefined) {
+                    levels = EFFORT_LEVELS.filter((level) => accepted.has(level));
+                  }
+                } else {
+                  // Auth, rate-limit, or server failure while probing the
+                  // sentinel; abort rather than record a partial set.
+                  failed = `HTTP ${sentinel.status}`;
                 }
-                if (response.status === 400 || response.status === 422) {
-                  // Rejective status without an enumerable list: this level
-                  // alone is unsupported, keep probing the rest.
-                  continue;
-                }
-                // Auth, rate-limit, or server failure is not a verdict on
-                // this level; abort the model rather than record a partial
-                // set as the ladder.
-                failed = `HTTP ${response.status}`;
-                break;
-              } catch (error: unknown) {
-                failed = String(error);
-                break;
               }
+            } catch (error: unknown) {
+              failed = String(error);
             }
             if (failed !== undefined) {
               ctx.ui.notify(
@@ -781,8 +836,7 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
               );
               continue;
             }
-            const levels = listedLevels ?? EFFORT_LEVELS.filter((level) => accepted.has(level));
-            if (levels.length === 0) {
+            if (levels === undefined || levels.length === 0) {
               ctx.ui.notify(
                 `  [${server.name}] ${model.id}: every effort level was rejected without naming a supported set, keeping ${ladderBucket[model.id] ? "the recorded ladder" : "the default ladder"}`,
                 "warning",
@@ -793,18 +847,15 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
             const changed =
               previous === undefined || previous.join(",") !== levels.join(",");
             ladderBucket[model.id] = [...levels];
+            const description = unvalidated
+              ? `does not validate reasoning_effort; recording the default ladder (${levels.join(", ")})`
+              : `template implements ${levels.join(", ")}, recording that ladder`;
             if (changed) {
               ladderTotal += 1;
               touchedProviders.add(server.provider);
-              ctx.ui.notify(
-                `  [${server.name}] ${model.id}: template implements ${levels.join(", ")}, recording that ladder`,
-                "info",
-              );
+              ctx.ui.notify(`  [${server.name}] ${model.id}: ${description}`, "info");
             } else {
-              ctx.ui.notify(
-                `  [${server.name}] ${model.id}: template implements ${levels.join(", ")} (unchanged)`,
-                "info",
-              );
+              ctx.ui.notify(`  [${server.name}] ${model.id}: ${description} (unchanged)`, "info");
             }
           }
         }
