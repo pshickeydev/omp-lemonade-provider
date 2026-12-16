@@ -1,7 +1,8 @@
 {
   "servers": {
     "local": {
-      "Some-Model-That-Reasons": true
+      "Some-Model-That-Reasons": true,
+      "Some-Model-Without-Reasoning": false
     },
     "office": {
       "Another-Model-That-Reasons": true

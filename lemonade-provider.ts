@@ -201,8 +201,10 @@ const EFFORT_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"] as co
 
 type EffortLevel = (typeof EFFORT_LEVELS)[number];
 
-// server name -> model id -> true. The local server's bucket is keyed "local".
-type ExtraReasoningBuckets = Record<string, Record<string, true>>;
+// server name -> model id -> verdict: true emits reasoning_content, false was
+// probed and did not. Absent means never probed; the local server's bucket is
+// keyed "local".
+type ExtraReasoningBuckets = Record<string, Record<string, boolean>>;
 // server name -> model id -> the effort levels that model's chat template
 // implements (the full canonical set when every level is accepted). Absent
 // for models whose template has never been probed.
@@ -219,13 +221,13 @@ interface ExtraReasoningFile {
   ladders?: Record<string, unknown>;
 }
 
-// Values are filtered to `true` so hand-edited `false` entries drop out
-// instead of being probed forever.
-const filterTrue = (map: unknown): Record<string, true> | undefined => {
+// Keep only boolean verdicts; other values in a hand-edited file are dropped.
+const filterVerdicts = (map: unknown): Record<string, boolean> | undefined => {
   if (map === null || typeof map !== "object" || Array.isArray(map)) return undefined;
-  return Object.fromEntries(
-    Object.entries(map).filter(([, value]) => value === true),
-  ) as Record<string, true>;
+  const verdicts = Object.fromEntries(
+    Object.entries(map).filter(([, value]) => typeof value === "boolean"),
+  ) as Record<string, boolean>;
+  return Object.keys(verdicts).length > 0 ? verdicts : undefined;
 };
 
 // Same narrowing for ladders: drop unknown IDs and any level outside
@@ -260,13 +262,13 @@ function loadExtraReasoning(
     const file = parsed as ExtraReasoningFile;
     if ("servers" in file && file.servers !== null && typeof file.servers === "object") {
       for (const [name, map] of Object.entries(file.servers)) {
-        const filtered = filterTrue(map);
+        const filtered = filterVerdicts(map);
         if (filtered) buckets[name] = filtered;
       }
     } else if ("extraReasoning" in file) {
       // Legacy single-server format: everything was the local server.
-      const local = filterTrue(file.extraReasoning);
-      if (local && Object.keys(local).length > 0) buckets[LOCAL_SERVER_NAME] = local;
+      const local = filterVerdicts(file.extraReasoning);
+      if (local) buckets[LOCAL_SERVER_NAME] = local;
     }
     // Ladders ride alongside `servers` in the same file, so they survive the
     // legacy shape too: an absent key simply narrows nothing.
@@ -354,7 +356,7 @@ const DEFAULT_EFFORTS = ["low", "medium", "high"] as const;
 // levels that model's chat template implements, once learned.
 function mapModel(
   m: LemonadeModelEntry,
-  bucket: Record<string, true>,
+  bucket: Record<string, boolean>,
   ladder?: readonly EffortLevel[],
 ) {
   // `context_length` is the effective window: the loaded ctx_size, else
@@ -544,6 +546,108 @@ async function probeEffort(
   };
 }
 
+// An effort rejection can arrive as 400/422, or as a 500 from a Jinja
+// template's raise_exception("Unknown reasoning_effort: ...") (seen on
+// Inkling-2-Mini-GGUF). Other 500s (e.g. model load errors) are server
+// failures, not verdicts on a level.
+const isEffortRejection = (probe: EffortProbeResult): boolean =>
+  probe.status === 400 ||
+  probe.status === 422 ||
+  (probe.errorText !== undefined && /reasoning[_ ]effort/i.test(probe.errorText));
+
+function probeFailureDetail(probe: EffortProbeResult): string {
+  const detail = probe.errorText?.replace(/\s+/g, " ").trim();
+  if (detail === undefined || detail === "") return `HTTP ${probe.status}`;
+  const snippet = detail.length > 160 ? `${detail.slice(0, 160)}…` : detail;
+  return `HTTP ${probe.status}: ${snippet}`;
+}
+
+type LadderLearning = "changed" | "unchanged" | "failed";
+
+// Learn one model's effort ladder and record it in `ladderBucket`. Sends an
+// invalid sentinel first: accepting it means the template ignores
+// reasoning_effort (no validation), so only the default ladder is safe;
+// rejecting it with a named set records that set; any other effort rejection
+// falls back to probing each canonical level. Transport/server failures keep
+// the existing ladder (or default) and leave the model to be retried.
+async function learnEffortLadder(
+  server: LemonadeServer,
+  modelId: string,
+  ladderBucket: Record<string, EffortLevel[]>,
+  notify: (message: string, level: "info" | "warning") => void,
+): Promise<LadderLearning> {
+  let levels: EffortLevel[] | undefined;
+  let unvalidated = false;
+  let failure: string | undefined;
+  try {
+    const sentinel = await probeEffort(server, modelId, "__invalid_effort__");
+    if (sentinel.accepted) {
+      levels = [...DEFAULT_EFFORTS];
+      unvalidated = true;
+    } else {
+      const namedFrom = (errorText?: string) =>
+        errorText === undefined ? undefined : parseTemplateEffortLevels(errorText);
+      let named = namedFrom(sentinel.errorText);
+      if (named !== undefined) {
+        levels = named;
+      } else if (isEffortRejection(sentinel)) {
+        const accepted = new Set<EffortLevel>();
+        for (const level of EFFORT_LEVELS) {
+          const probe = await probeEffort(server, modelId, level);
+          if (probe.accepted) {
+            accepted.add(level);
+            continue;
+          }
+          const fromLevel = namedFrom(probe.errorText);
+          if (fromLevel !== undefined) {
+            levels = fromLevel;
+            break;
+          }
+          if (isEffortRejection(probe)) {
+            // Rejective status without an enumerable list: this level alone
+            // is unsupported, keep probing the rest.
+            continue;
+          }
+          failure = probeFailureDetail(probe);
+          break;
+        }
+        if (failure === undefined && levels === undefined) {
+          levels = EFFORT_LEVELS.filter((level) => accepted.has(level));
+        }
+      } else {
+        failure = probeFailureDetail(sentinel);
+      }
+    }
+  } catch (error: unknown) {
+    failure = String(error);
+  }
+  if (failure !== undefined) {
+    notify(
+      `  [${server.name}] ${modelId}: ladder probe failed (${failure}), keeping ${ladderBucket[modelId] ? "the recorded ladder" : "the default ladder"}`,
+      "warning",
+    );
+    return "failed";
+  }
+  if (levels === undefined || levels.length === 0) {
+    notify(
+      `  [${server.name}] ${modelId}: every effort level was rejected without naming a supported set, keeping ${ladderBucket[modelId] ? "the recorded ladder" : "the default ladder"}`,
+      "warning",
+    );
+    return "failed";
+  }
+  const previous = ladderBucket[modelId];
+  const changed = previous === undefined || previous.join(",") !== levels.join(",");
+  ladderBucket[modelId] = [...levels];
+  const detail = unvalidated
+    ? `does not validate reasoning_effort; default ladder is ${levels.join(", ")}`
+    : `template implements ${levels.join(", ")}`;
+  notify(
+    `  [${server.name}] ${modelId}: ${detail}${changed ? ", recording it" : " (unchanged)"}`,
+    "info",
+  );
+  return changed ? "changed" : "unchanged";
+}
+
 export default function lemonadeProvider(pi: ExtensionAPI) {
   const warn = (message: string) => pi.logger?.warn?.(message);
   const servers: LemonadeServer[] = [
@@ -631,6 +735,8 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
       }
 
       let addedTotal = 0;
+      let nonReasoningTotal = 0;
+      let changedVerdicts = 0;
       let removedTotal = 0;
       let ladderTotal = 0;
       const touchedProviders = new Set<string>();
@@ -687,15 +793,26 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
         }
 
         const unlabeled = result.entries.filter(
-          (m) => isChat(m) && !hasReasoningLabel(m) && (forceAll || bucket[m.id] !== true),
+          (m) => isChat(m) && !hasReasoningLabel(m) && (forceAll || bucket[m.id] === undefined),
         );
+        const ladderProbedNow = new Set<string>();
+        const notify = (message: string, level: "info" | "warning") =>
+          ctx.ui.notify(message, level);
+        const learnLadder = async (modelId: string): Promise<void> => {
+          ladderProbedNow.add(modelId);
+          const outcome = await learnEffortLadder(server, modelId, ladderBucket, notify);
+          if (outcome === "changed") {
+            ladderTotal += 1;
+            touchedProviders.add(server.provider);
+          }
+        };
 
         if (unlabeled.length === 0 && staleIds.length === 0 && staleLadders.length === 0) {
           // Nothing to do, but do NOT `continue`: effort ladders are learned
           // for reasoning-labeled models too, and a server whose catalog is
           // entirely labeled reasoners would otherwise never narrow one.
           ctx.ui.notify(
-            `lemonade-probe [${server.name}]: nothing new to probe and no stale entries to remove.`,
+            `lemonade-probe [${server.name}]: no unlabeled models to probe and no stale entries to remove.`,
             "info",
           );
         }
@@ -728,12 +845,35 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
               }
               const payload: unknown = await response.json();
               if (carriesReasoningContent(payload)) {
+                const changed = bucket[model.id] !== true;
                 bucket[model.id] = true;
-                addedTotal += 1;
-                touchedProviders.add(server.provider);
-                ctx.ui.notify(`  [${server.name}] ${model.id}: reasoning detected`, "info");
+                if (changed) {
+                  addedTotal += 1;
+                  changedVerdicts += 1;
+                  touchedProviders.add(server.provider);
+                }
+                ctx.ui.notify(
+                  `  [${server.name}] ${model.id}: reasoning detected${changed ? "" : " (unchanged)"}`,
+                  "info",
+                );
+                // Learn the ladder immediately while this model is loaded,
+                // instead of loading it a second time in the ladder pass.
+                if (forceAll || ladderBucket[model.id] === undefined) {
+                  await learnLadder(model.id);
+                }
               } else if (completionEmittedContent(payload)) {
-                ctx.ui.notify(`  [${server.name}] ${model.id}: no reasoning content`, "info");
+                const changed = bucket[model.id] !== false;
+                if (changed) {
+                  bucket[model.id] = false;
+                  nonReasoningTotal += 1;
+                  changedVerdicts += 1;
+                  touchedProviders.add(server.provider);
+                  delete ladderBucket[model.id];
+                }
+                ctx.ui.notify(
+                  `  [${server.name}] ${model.id}: no reasoning content${changed ? "" : " (unchanged)"}`,
+                  "info",
+                );
               } else {
                 // HTTP 200 but no output: lemonade may be masking a backend
                 // error, so the probe result is unknown, not "no reasoning".
@@ -747,22 +887,14 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
             }
           }
         }
-        // Effort ladders. Servers validate reasoning_effort against the
-        // model's chat template, and some templates implement only part of
-        // omp's ladder (Qwen4-35B-A3B-GGUF: low, high, xhigh — no medium).
-        // Advertising a level the template lacks turns every request at that
-        // level into a 400, the default included, so learn the real set and
-        // record it per model. First send an invalid sentinel: accepting it
-        // means the template ignores reasoning_effort (no validation), so
-        // only the default ladder is safe to record; rejecting it with a
-        // named set records that set; rejecting it without one falls back to
-        // probing each canonical level. Runs once per reasoning model
-        // (labeled or probe-detected); recorded ladders skip it on later
-        // runs, and `--all` re-probes them.
+        // Effort ladders for reasoning-labeled models (and detected models
+        // when re-probing with --all). Newly detected reasoners already had
+        // their ladder learned inline during the detection pass.
         const needLadder = result.entries.filter(
           (m) =>
             isChat(m) &&
             (hasReasoningLabel(m) || bucket[m.id] === true) &&
+            !ladderProbedNow.has(m.id) &&
             (forceAll || ladderBucket[m.id] === undefined),
         );
         if (needLadder.length > 0) {
@@ -771,92 +903,7 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
             "info",
           );
           for (const model of needLadder) {
-            let levels: EffortLevel[] | undefined;
-            let unvalidated = false;
-            let failed: string | undefined;
-            try {
-              const sentinel = await probeEffort(server, model.id, "__invalid_effort__");
-              if (sentinel.accepted) {
-                // The server accepts even a bogus value, so its template
-                // does not validate (or implement) reasoning_effort levels.
-                // Advertising all six would claim a ladder that does not
-                // exist; keep and cache the safe default instead.
-                levels = [...DEFAULT_EFFORTS];
-                unvalidated = true;
-              } else {
-                let named =
-                  sentinel.errorText === undefined
-                    ? undefined
-                    : parseTemplateEffortLevels(sentinel.errorText);
-                if (named !== undefined) {
-                  levels = named;
-                } else if (sentinel.status === 400 || sentinel.status === 422) {
-                  const accepted = new Set<EffortLevel>();
-                  for (const level of EFFORT_LEVELS) {
-                    const probe = await probeEffort(server, model.id, level);
-                    if (probe.accepted) {
-                      accepted.add(level);
-                      continue;
-                    }
-                    named =
-                      probe.errorText === undefined
-                        ? undefined
-                        : parseTemplateEffortLevels(probe.errorText);
-                    if (named !== undefined) {
-                      levels = named;
-                      break;
-                    }
-                    if (probe.status === 400 || probe.status === 422) {
-                      // Rejective status without an enumerable list: this
-                      // level alone is unsupported, keep probing the rest.
-                      continue;
-                    }
-                    // Auth, rate-limit, or server failure is not a verdict
-                    // on this level; abort the model rather than record a
-                    // partial set as the ladder.
-                    failed = `HTTP ${probe.status}`;
-                    break;
-                  }
-                  if (failed === undefined && levels === undefined) {
-                    levels = EFFORT_LEVELS.filter((level) => accepted.has(level));
-                  }
-                } else {
-                  // Auth, rate-limit, or server failure while probing the
-                  // sentinel; abort rather than record a partial set.
-                  failed = `HTTP ${sentinel.status}`;
-                }
-              }
-            } catch (error: unknown) {
-              failed = String(error);
-            }
-            if (failed !== undefined) {
-              ctx.ui.notify(
-                `  [${server.name}] ${model.id}: ladder probe failed (${failed}), keeping ${ladderBucket[model.id] ? "the recorded ladder" : "the default ladder"}`,
-                "warning",
-              );
-              continue;
-            }
-            if (levels === undefined || levels.length === 0) {
-              ctx.ui.notify(
-                `  [${server.name}] ${model.id}: every effort level was rejected without naming a supported set, keeping ${ladderBucket[model.id] ? "the recorded ladder" : "the default ladder"}`,
-                "warning",
-              );
-              continue;
-            }
-            const previous = ladderBucket[model.id];
-            const changed =
-              previous === undefined || previous.join(",") !== levels.join(",");
-            ladderBucket[model.id] = [...levels];
-            const description = unvalidated
-              ? `does not validate reasoning_effort; recording the default ladder (${levels.join(", ")})`
-              : `template implements ${levels.join(", ")}, recording that ladder`;
-            if (changed) {
-              ladderTotal += 1;
-              touchedProviders.add(server.provider);
-              ctx.ui.notify(`  [${server.name}] ${model.id}: ${description}`, "info");
-            } else {
-              ctx.ui.notify(`  [${server.name}] ${model.id}: ${description} (unchanged)`, "info");
-            }
+            await learnLadder(model.id);
           }
         }
 
@@ -877,7 +924,7 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
         );
       }
 
-      if (addedTotal > 0 || removedTotal > 0 || ladderTotal > 0) {
+      if (changedVerdicts > 0 || removedTotal > 0 || ladderTotal > 0) {
         // Drop emptied buckets so the file stays tidy.
         for (const name of Object.keys(buckets)) {
           if (Object.keys(buckets[name]!).length === 0) delete buckets[name];
@@ -892,12 +939,18 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
         const path = join(dir, "extra-reasoning.local.json");
         writeFileSync(path, `${JSON.stringify(file, null, 2)}\n`);
         const refresh = [...touchedProviders].map((p) => `omp models refresh ${p}`).join(" / ");
+        const parts = [
+          addedTotal > 0 ? `${addedTotal} reasoning model(s) added` : "",
+          nonReasoningTotal > 0 ? `${nonReasoningTotal} non-reasoning verdict(s) recorded` : "",
+          removedTotal > 0 ? `${removedTotal} stale model(s) removed` : "",
+          ladderTotal > 0 ? `${ladderTotal} effort ladder(s) recorded` : "",
+        ].filter((part) => part !== "");
         ctx.ui.notify(
-          `lemonade-probe: wrote ${path} — added ${addedTotal}, removed ${removedTotal} stale model(s), recorded ${ladderTotal} effort ladder(s). Run \`${refresh}\` (or restart omp) to apply.`,
+          `lemonade-probe: wrote ${path} — ${parts.join(", ")}. Run \`${refresh}\` (or restart omp) to apply.`,
           "info",
         );
       } else {
-        ctx.ui.notify("lemonade-probe: no new reasoning models found or ladder changes recorded.", "info");
+        ctx.ui.notify("lemonade-probe: no new verdicts or ladder changes recorded.", "info");
       }
     },
   });

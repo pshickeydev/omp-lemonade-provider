@@ -111,7 +111,8 @@ LAN names):
 {
   "servers": {
     "local": {
-      "Some-Model-That-Reasons": true
+      "Some-Model-That-Reasons": true,
+      "Some-Model-Without-Reasoning": false
     },
     "office": {
       "Another-Model-That-Reasons": true
@@ -119,6 +120,10 @@ LAN names):
   }
 }
 ```
+
+A `true` value means the probe found `reasoning_content`; `false` means it was
+probed and emitted none, so later runs skip it too. Deleting an entry (or
+running `/lemonade-probe --all`) makes the model get probed again.
 
 The same file carries a `ladders` map — server name, then model ID, then the
 effort levels that model's chat template actually implements (see
@@ -151,25 +156,29 @@ Inside an omp session, run:
 ```
 
 For each selected server it probes every chat model that lacks the
-`reasoning` label and isn't already listed for that server, with a small
+`reasoning` label and isn't already recorded for that server, with a small
 completion request (`"What is 17*23? Think briefly then answer."`,
 `max_tokens: 512` — trivial prompts don't elicit reasoning on all models), and
-appends models whose response carries `reasoning_content` to that server's
-bucket in `extra-reasoning.local.json`. Probes run sequentially with a 120 s
-budget each; cold models JIT-load on first probe and can take minutes. It also
+records `true` (carries `reasoning_content`) or `false` (emits no reasoning)
+for it in that server's bucket in `extra-reasoning.local.json`. When a model
+is detected as a reasoner, its effort ladder is probed immediately while that
+model is still loaded, rather than reloading it for a separate ladder pass.
+Probes run sequentially with a 120 s budget each; cold models JIT-load on
+first probe and can take minutes. It also
 drops entries in a probed server's reasoning bucket and its
 [`ladders`](#effort-ladders) map for models no longer on that server (gone
 from its `/v1/models`), so neither list accumulates dead entries — it
-rewrites the file whenever it adds or removes something. An unreachable or
-malformed server is reported and skipped: its bucket is neither pruned nor
-probed, so a transient failure can never wipe it. A bucket belonging to a
-server that is no longer configured in the current environment (e.g. a LAN
-entry dropped from `LEMONADE_LAN_SERVERS`) can never be pruned — it is
+rewrites the file whenever it adds, updates, or removes something. An
+unreachable or malformed server is reported and skipped: its bucket is
+neither pruned nor probed, so a transient failure can never wipe it. A bucket
+belonging to a server that is no longer configured in the current environment
+(e.g. a LAN entry dropped from `LEMONADE_LAN_SERVERS`) can never be pruned — it is
 reported so, and kept until that server returns or you delete it by hand.
-By default, models already recorded (a reasoning verdict in the bucket or a
-learned effort ladder) are skipped, so re-runs only probe new models; pass
-`--all` to re-probe every chat model, including already-recorded ones, after
-changing a chat template or re-downloading a checkpoint. After it reports
+By default, models already recorded (a true/false reasoning verdict in the
+bucket or a learned effort ladder) are skipped, so re-runs only probe new
+models; pass `--all` to re-probe every chat model, including already-recorded
+ones (true and false verdicts alike), after changing a chat template or
+re-downloading a checkpoint. After it reports
 additions, run `omp models refresh <provider>` (e.g. `omp models refresh
 lemonade-office`, or `lemonade` for the local server) to apply.
 
@@ -205,6 +214,10 @@ no recorded ladder yet it sends one cheap sentinel request with an invalid
 - If the server **rejects** the sentinel and names the supported set
   (llama.cpp's "supported levels: ...", the template's "Supported efforts
   are ...", or lemonade's "must be ..." enumeration), that set is recorded.
+  Rejections can arrive as 400/422 or as a 500 from a Jinja template's
+  `Unknown reasoning_effort` exception (seen on `Inkling-2-Mini-GGUF`). A
+  real server failure such as a model load error is reported with its message
+  and keeps the current ladder for retry.
 - If it rejects the sentinel without naming a set, the probe falls back to
   the canonical levels (`minimal, low, medium, high, xhigh, max`), recording
   the individually accepted ones and stopping early if a later rejection
