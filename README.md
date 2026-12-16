@@ -122,8 +122,10 @@ LAN names):
 
 The same file carries a `ladders` map — server name, then model ID, then the
 effort levels that model's chat template actually implements (see
-[Effort ladders](#effort-ladders)). `/lemonade-probe` fills it in; a model
-with no entry keeps the default ladder.
+[Effort ladders](#effort-ladders)), including the full canonical set when
+every level is accepted. `/lemonade-probe` probes each reasoning model once
+and records its real set; a model with no entry has never been probed and
+keeps the default ladder.
 
 A model's verdict is per server: the same model ID served by two machines with
 different builds gets probed (and can differ) on each.
@@ -143,6 +145,8 @@ Inside an omp session, run:
 /lemonade-probe                 # all servers: local + every LAN entry
 /lemonade-probe office          # only the `office` server
 /lemonade-probe local kitchen   # any combination
+/lemonade-probe --all           # re-probe recorded models too
+/lemonade-probe office --all    # re-probe one server, recorded models too
 ```
 
 For each selected server it probes every chat model that lacks the
@@ -161,8 +165,11 @@ probed, so a transient failure can never wipe it. A bucket belonging to a
 server that is no longer configured in the current environment (e.g. a LAN
 entry dropped from `LEMONADE_LAN_SERVERS`) can never be pruned — it is
 reported so, and kept until that server returns or you delete it by hand.
-After it reports additions,
-run `omp models refresh <provider>` (e.g. `omp models refresh
+By default, models already recorded (a reasoning verdict in the bucket or a
+learned effort ladder) are skipped, so re-runs only probe new models; pass
+`--all` to re-probe every chat model, including already-recorded ones, after
+changing a chat template or re-downloading a checkpoint. After it reports
+additions, run `omp models refresh <provider>` (e.g. `omp models refresh
 lemonade-office`, or `lemonade` for the local server) to apply.
 
 ## Effort ladders
@@ -191,13 +198,17 @@ a blanket ladder.
 
 `/lemonade-probe` therefore also learns the real ladder. For every reasoning
 model on the selected server — reasoning-labeled or probe-detected — that has
-no recorded ladder yet it sends one cheap request with `reasoning_effort:
-"medium"`, `max_tokens: 16`; the rejection arrives before any tokens are
-generated. A template that names its own levels is recorded under `ladders`;
-one that accepts `medium` records nothing and keeps the default; a rejection
-that names nothing recognizable warns and also keeps the default. Recorded
+no recorded ladder yet it probes the canonical levels (`minimal, low, medium,
+high, xhigh, max`) with cheap `max_tokens: 16` requests, stopping early if a
+rejection names the supported set (llama.cpp's "supported levels: ...",
+the template's "Supported efforts are ...", or lemonade's "must be ..."
+enumeration). Accepted levels are recorded; when all are accepted the full
+six-level ladder is recorded, and when a template rejects levels without
+naming its set the individually accepted levels are recorded. A model whose
+probe fails for transport/auth/server reasons keeps whatever ladder was
+already recorded (or the default) and is retried on the next run. Recorded
 levels are ordered omp's way (`minimal, low, medium, high, xhigh, max`) and
-`off` is dropped from them: thinking-off is not a ladder rung, it rides
+`off`/`none` is dropped from them: thinking-off is not a ladder rung, it rides
 `reasoningDisableMode: "none-effort"`, which lemonade accepts as
 `reasoning_effort: "none"` — verified to suppress reasoning on both Qwen4
 variants.
@@ -212,9 +223,10 @@ Ladder entries are pruned with the reasoning bucket: a model that leaves the
 server takes its learned ladder with it, so a model that later returns under
 a different chat template is re-probed rather than served a stale ladder.
 
-Re-run `/lemonade-probe` and refresh after re-downloading a model or changing
-a checkpoint: the ladder is a property of the template the server loaded, not
-of the model ID.
+Re-run `/lemonade-probe --all` and refresh after re-downloading a model or
+changing a checkpoint: the ladder is a property of the template the server
+loaded, not of the model ID. Default runs skip models whose ladder is already
+recorded.
 
 ## Output cap
 
@@ -253,6 +265,21 @@ every request's cap to the room actually left
 
 ## Notes and limitations
 
+- **Newly downloaded models stay invisible until the cached roster is
+  refreshed.** omp persists every `fetchDynamicModels` result into
+  `~/.omp/agent/models.db` and serves that snapshot for ~24 h without
+  re-reading `/v1/models`; for extension-registered providers it is treated
+  as the authoritative catalog, and the extension config surface exposes no
+  TTL or always-refetch option to shorten it. So models you download on the
+  lemonade server after the last refresh do not appear in `omp models` or
+  model pickers until the snapshot expires or you run `omp models refresh
+  lemonade-<name>` (bare `omp models refresh` refreshes every provider).
+  The tell: `/lemonade-probe` reads the server live, so it can probe or prune
+  models that `omp models` does not list — that gap means the cache is stale,
+  not that discovery failed. Note the refresh runs out-of-process: a session
+  already running keeps the roster it hydrated at startup, so start a new
+  session after refreshing to select the new models. (Restarting alone is not
+  enough *before* refreshing — startup reuses a cache younger than 24 h.)
 - When no key is configured, the provider sends a placeholder
   `Authorization: Bearer LEMONADE_API_KEY_PLACEHOLDER` header: omp extensions
   require a credential field for custom providers, and a keyless lemonade

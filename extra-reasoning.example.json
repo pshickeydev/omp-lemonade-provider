@@ -9,7 +9,8 @@
   },
   "ladders": {
     "office": {
-      "A-Template-With-A-Narrow-Ladder": ["low", "high", "xhigh"]
+      "A-Template-With-A-Narrow-Ladder": ["low", "high", "xhigh"],
+      "A-Template-Accepting-All-Levels": ["minimal", "low", "medium", "high", "xhigh", "max"]
     }
   }
 }

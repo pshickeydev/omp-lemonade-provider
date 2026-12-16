@@ -204,7 +204,8 @@ type EffortLevel = (typeof EFFORT_LEVELS)[number];
 // server name -> model id -> true. The local server's bucket is keyed "local".
 type ExtraReasoningBuckets = Record<string, Record<string, true>>;
 // server name -> model id -> the effort levels that model's chat template
-// implements. Absent for models whose template was never narrowed.
+// implements (the full canonical set when every level is accepted). Absent
+// for models whose template has never been probed.
 type ExtraReasoningLadders = Record<string, Record<string, EffortLevel[]>>;
 
 interface ExtraReasoningFile {
@@ -213,8 +214,8 @@ interface ExtraReasoningFile {
   // and migrated into the "local" bucket. Never written back.
   extraReasoning?: Record<string, unknown>;
   // Per-server effort ladders learned by /lemonade-probe, keyed like
-  // `servers`. Absent means no model there is known to have a restrictive
-  // template, so every reasoner keeps the default ladder.
+  // `servers`. Absent means no model there has been probed yet, so every
+  // reasoner keeps the default ladder until a probe records its real one.
   ladders?: Record<string, unknown>;
 }
 
@@ -441,41 +442,57 @@ function completionEmittedContent(payload: unknown): boolean {
   );
 }
 
-// llama.cpp validates reasoning_effort against the model's chat template and
-// rejects a level the template does not implement with a 400 that names the
-// ones it does:
+// Servers reject an unsupported reasoning_effort with a 400 that names the
+// levels they do implement, in several wordings:
 //   reasoning_effort "medium" is not supported by the chat template,
 //   supported levels: low, high, xhigh
-// The template's own Jinja wording differs ("Supported efforts are xhigh,
-// high, low and off"), so both phrasings are matched.
-const TEMPLATE_LEVELS_RE = /supported (?:levels|efforts)(?: are)?\s*:?\s*([a-z][^\n.]*)/i;
+//   Supported efforts are xhigh, high, low and off
+//   reasoning_effort must be none, minimal, low, medium, high, xhigh, or max
+const EFFORT_LIST_PATTERNS = [
+  /supported\s+(?:levels|efforts|values)(?:\s+are)?\s*:?\s*([a-z][^\n.]*)/i,
+  /(?:reasoning_effort\s+)?must\s+be\s+(?:one\s+of\s+)?([a-z][^\n.]*)/i,
+  /(?:one\s+of|allowed\s+values|valid\s+values)\s*:?\s*([a-z][^\n.]*)/i,
+];
 
-// Pull the template's supported levels out of that rejection, in omp's
-// canonical order. "off" is dropped: thinking-off is not a ladder rung, it
-// rides reasoningDisableMode. Undefined when the message names nothing
-// recognizable, so the caller keeps the default ladder rather than guessing.
+// Pull the named levels out of that rejection, in omp's canonical order.
+// "off"/"none" are dropped: thinking-off is not a ladder rung, it rides
+// reasoningDisableMode. Undefined when the message names nothing
+// recognizable, so the caller keeps probing rather than guessing.
 function parseTemplateEffortLevels(message: string): EffortLevel[] | undefined {
-  const match = TEMPLATE_LEVELS_RE.exec(message);
-  if (match === null) return undefined;
-  const levels = new Set(
-    match[1]
-      .split(/[\s,]+/)
-      .map((token) => token.replace(/[^a-z]/gi, "").toLowerCase())
-      .filter((token): token is EffortLevel => (EFFORT_LEVELS as readonly string[]).includes(token)),
-  );
-  if (levels.size === 0) return undefined;
-  return EFFORT_LEVELS.filter((level) => levels.has(level));
+  for (const pattern of EFFORT_LIST_PATTERNS) {
+    const match = pattern.exec(message);
+    if (match === null) continue;
+    const tokens = match[1]
+      .toLowerCase()
+      .split(/[^a-z]+/)
+      .filter((token) => token !== "");
+    const levels = EFFORT_LEVELS.filter((level) => tokens.includes(level));
+    if (levels.length > 0) return [...levels];
+  }
+  return undefined;
 }
 
-// The message of an OpenAI-shaped error body, read for a rejection the server
-// relayed as JSON. Narrowed with `in` rather than a cast: a success payload,
-// or any shape without error.message, yields undefined.
+// The message of an error body, read for a rejection relayed as JSON.
+// Narrowed with `in` rather than a cast: a success payload yields undefined.
+// Handles lemonade's OpenAI-shaped `error.message`, a bare `error` string,
+// and top-level `message`/`detail` fields.
 function completionErrorMessage(payload: unknown): string | undefined {
-  if (typeof payload !== "object" || payload === null || !("error" in payload)) return undefined;
-  const error: unknown = payload.error;
-  if (typeof error !== "object" || error === null || !("message" in error)) return undefined;
-  const message: unknown = error.message;
-  return typeof message === "string" && message !== "" ? message : undefined;
+  if (typeof payload !== "object" || payload === null) return undefined;
+  if ("error" in payload) {
+    const error: unknown = payload.error;
+    if (typeof error === "string" && error !== "") return error;
+    if (typeof error === "object" && error !== null && "message" in error) {
+      const message: unknown = error.message;
+      if (typeof message === "string" && message !== "") return message;
+    }
+  }
+  if ("message" in payload && typeof payload.message === "string" && payload.message !== "") {
+    return payload.message;
+  }
+  if ("detail" in payload && typeof payload.detail === "string" && payload.detail !== "") {
+    return payload.detail;
+  }
+  return undefined;
 }
 
 export default function lemonadeProvider(pi: ExtensionAPI) {
@@ -522,24 +539,30 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
     });
   }
 
-  // /lemonade-probe [name ...]: behavioral detection for unlabeled reasoners.
-  // With no argument it walks every configured server; with names it probes
-  // only those (`local` plus the LAN names). Per server it sequentially probes
-  // chat models that lack the "reasoning" label (and are not already listed
-  // for that server) with a tiny completion request; models whose response
-  // carries reasoning_content are added to that server's bucket in
-  // extra-reasoning.local.json, and entries for models no longer on that
-  // server are pruned. Cold models JIT-load on first probe, so this can take a
-  // while; failures are skipped, never fatal. Run
+  // /lemonade-probe [name ...] [--all]: behavioral detection for unlabeled
+  // reasoners and chat-template effort ladders. With no server names it walks
+  // every configured server; with names it probes only those (`local` plus
+  // the LAN names). Per server it sequentially probes chat models that lack
+  // the "reasoning" label (and are not already listed for that server) with a
+  // tiny completion request; models whose response carries reasoning_content
+  // are added to that server's bucket in extra-reasoning.local.json, and
+  // entries for models no longer on that server are pruned. Reasoning models
+  // without a recorded ladder are probed once and their real effort set
+  // saved, so re-runs skip them; `--all` re-probes already-recorded models
+  // (both reasoning verdicts and ladders). Cold models JIT-load on first
+  // probe, so this can take a while; failures are skipped, never fatal. Run
   // `omp models refresh <provider>` afterwards.
   pi.registerCommand("lemonade-probe", {
     description:
-      "Probe lemonade chat servers' models for unlabeled reasoning support and update the per-server lists",
+      "Probe lemonade chat servers' models for unlabeled reasoning support and effort ladders (pass --all to re-probe recorded models)",
     handler: async (args, ctx) => {
-      const selection = (args ?? "")
+      const tokens = (args ?? "")
         .trim()
         .split(/[\s,]+/)
-        .filter((token) => token !== "")
+        .filter((token) => token !== "");
+      const forceAll = tokens.some((token) => token.toLowerCase() === "--all");
+      const selection = tokens
+        .filter((token) => token.toLowerCase() !== "--all")
         .map((token) => token.toLowerCase());
 
       let targets: LemonadeServer[];
@@ -615,7 +638,7 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
         }
 
         const unlabeled = result.entries.filter(
-          (m) => isChat(m) && !hasReasoningLabel(m) && bucket[m.id] !== true,
+          (m) => isChat(m) && !hasReasoningLabel(m) && (forceAll || bucket[m.id] !== true),
         );
 
         if (unlabeled.length === 0 && staleIds.length === 0 && staleLadders.length === 0) {
@@ -675,20 +698,20 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
             }
           }
         }
-        // Effort ladders. llama.cpp validates reasoning_effort against the
+        // Effort ladders. Servers validate reasoning_effort against the
         // model's chat template, and some templates implement only part of
         // omp's ladder (Qwen4-35B-A3B-GGUF: low, high, xhigh — no medium).
         // Advertising a level the template lacks turns every request at that
         // level into a 400, the default included, so learn the real set and
-        // record it per model. One request per reasoning model with no
-        // recorded ladder yet; a rejected level comes back before any tokens
-        // are generated, so this is cheap when it narrows something. Runs for
-        // every reasoning model on the server, labeled or probe-detected.
+        // record it per model. Probe each canonical level until a rejection
+        // names the full supported set; accepted levels generate at most 16
+        // tokens. Runs once per reasoning model (labeled or probe-detected);
+        // recorded ladders skip it on later runs, and `--all` re-probes them.
         const needLadder = result.entries.filter(
           (m) =>
             isChat(m) &&
             (hasReasoningLabel(m) || bucket[m.id] === true) &&
-            ladderBucket[m.id] === undefined,
+            (forceAll || ladderBucket[m.id] === undefined),
         );
         if (needLadder.length > 0) {
           ctx.ui.notify(
@@ -696,47 +719,91 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
             "info",
           );
           for (const model of needLadder) {
-            try {
-              const response = await fetch(`${server.baseUrl}/v1/chat/completions`, {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  ...(server.apiKey ? { Authorization: `Bearer ${server.apiKey}` } : {}),
-                },
-                body: JSON.stringify({
-                  model: model.id,
-                  messages: [{ role: "user", content: "Reply with exactly: ok" }],
-                  reasoning_effort: "medium",
-                  max_tokens: 16,
-                }),
-                signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
-              });
-              const payload: unknown = await response.json();
-              const message = completionErrorMessage(payload);
-              if (message === undefined) {
-                // "medium" accepted (or failed some other way): nothing to
-                // narrow, so the default ladder stays correct.
-                continue;
+            const accepted = new Set<EffortLevel>();
+            let listedLevels: EffortLevel[] | undefined;
+            let failed: string | undefined;
+            for (const level of EFFORT_LEVELS) {
+              try {
+                const response = await fetch(`${server.baseUrl}/v1/chat/completions`, {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/json",
+                    ...(server.apiKey ? { Authorization: `Bearer ${server.apiKey}` } : {}),
+                  },
+                  body: JSON.stringify({
+                    model: model.id,
+                    messages: [{ role: "user", content: "Reply with exactly: ok" }],
+                    reasoning_effort: level,
+                    max_tokens: 16,
+                  }),
+                  signal: AbortSignal.timeout(PROBE_TIMEOUT_MS),
+                });
+                const rawText = await response.text();
+                let payload: unknown;
+                try {
+                  payload = JSON.parse(rawText);
+                } catch {
+                  payload = undefined;
+                }
+                const message = completionErrorMessage(payload);
+                if (response.ok && message === undefined) {
+                  accepted.add(level);
+                  continue;
+                }
+                // An unsupported level names the supported set when the
+                // template/wrapper provides one; that list is authoritative.
+                const errorText =
+                  message ?? (rawText.trim() !== "" ? rawText.trim() : undefined);
+                const named = errorText === undefined ? undefined : parseTemplateEffortLevels(errorText);
+                if (named !== undefined) {
+                  listedLevels = named;
+                  break;
+                }
+                if (response.status === 400 || response.status === 422) {
+                  // Rejective status without an enumerable list: this level
+                  // alone is unsupported, keep probing the rest.
+                  continue;
+                }
+                // Auth, rate-limit, or server failure is not a verdict on
+                // this level; abort the model rather than record a partial
+                // set as the ladder.
+                failed = `HTTP ${response.status}`;
+                break;
+              } catch (error: unknown) {
+                failed = String(error);
+                break;
               }
-              const levels = parseTemplateEffortLevels(message);
-              if (levels === undefined) {
-                ctx.ui.notify(
-                  `  [${server.name}] ${model.id}: template rejected "medium" without naming its levels (${message.slice(0, 80)}), keeping the default ladder`,
-                  "warning",
-                );
-                continue;
-              }
-              ladderBucket[model.id] = levels;
+            }
+            if (failed !== undefined) {
+              ctx.ui.notify(
+                `  [${server.name}] ${model.id}: ladder probe failed (${failed}), keeping ${ladderBucket[model.id] ? "the recorded ladder" : "the default ladder"}`,
+                "warning",
+              );
+              continue;
+            }
+            const levels = listedLevels ?? EFFORT_LEVELS.filter((level) => accepted.has(level));
+            if (levels.length === 0) {
+              ctx.ui.notify(
+                `  [${server.name}] ${model.id}: every effort level was rejected without naming a supported set, keeping ${ladderBucket[model.id] ? "the recorded ladder" : "the default ladder"}`,
+                "warning",
+              );
+              continue;
+            }
+            const previous = ladderBucket[model.id];
+            const changed =
+              previous === undefined || previous.join(",") !== levels.join(",");
+            ladderBucket[model.id] = [...levels];
+            if (changed) {
               ladderTotal += 1;
               touchedProviders.add(server.provider);
               ctx.ui.notify(
                 `  [${server.name}] ${model.id}: template implements ${levels.join(", ")}, recording that ladder`,
                 "info",
               );
-            } catch (error: unknown) {
+            } else {
               ctx.ui.notify(
-                `  [${server.name}] ${model.id}: ladder probe failed (${String(error)}), keeping the default ladder`,
-                "warning",
+                `  [${server.name}] ${model.id}: template implements ${levels.join(", ")} (unchanged)`,
+                "info",
               );
             }
           }
@@ -775,11 +842,11 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
         writeFileSync(path, `${JSON.stringify(file, null, 2)}\n`);
         const refresh = [...touchedProviders].map((p) => `omp models refresh ${p}`).join(" / ");
         ctx.ui.notify(
-          `lemonade-probe: wrote ${path} — added ${addedTotal}, removed ${removedTotal} stale model(s), narrowed ${ladderTotal} effort ladder(s). Run \`${refresh}\` (or restart omp) to apply.`,
+          `lemonade-probe: wrote ${path} — added ${addedTotal}, removed ${removedTotal} stale model(s), recorded ${ladderTotal} effort ladder(s). Run \`${refresh}\` (or restart omp) to apply.`,
           "info",
         );
       } else {
-        ctx.ui.notify("lemonade-probe: no new reasoning models found.", "info");
+        ctx.ui.notify("lemonade-probe: no new reasoning models found or ladder changes recorded.", "info");
       }
     },
   });
