@@ -138,7 +138,7 @@ function parseLanServers(warn: (message: string) => void): LemonadeServer[] {
 // cannot handle; otherwise the same normalization LAN entries get applies.
 const localOverride = process.env.LEMONADE_BASE_URL;
 const LOCAL_BASE_URL =
-  localOverride === undefined
+  localOverride === undefined || localOverride.trim() === ""
     ? `http://localhost:${DEFAULT_LEMONADE_PORT}`
     : (normalizeBaseUrl(localOverride) ?? localOverride.trim().replace(/\/+$/, ""));
 
@@ -535,7 +535,23 @@ async function probeEffort(
   }
   const message = completionErrorMessage(payload);
   if (response.ok && message === undefined) {
-    return { status: response.status, accepted: true };
+    // A 2xx with no error body is only "accepted" when the completion
+    // actually emitted content. lemonade relays backend rejections
+    // (e.g. a template raise_exception for an unsupported
+    // reasoning_effort) as HTTP 200 with an empty completion — the
+    // status code is lost in the SSE relay (see README). Treating
+    // that as acceptance would record a wrong ladder: the sentinel
+    // would look "unvalidated" (default low/medium/high even when
+    // medium 400s) or every per-level probe would look accepted
+    // (all 6 levels recorded when the template rejects some).
+    if (completionEmittedContent(payload)) {
+      return { status: response.status, accepted: true };
+    }
+    return {
+      status: response.status,
+      accepted: false,
+      errorText: "empty completion (backend rejection relayed as HTTP 200, status lost)",
+    };
   }
   const errorText =
     message ?? (rawText.trim() !== "" ? rawText.trim() : undefined);
@@ -682,6 +698,10 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
         const result = await fetchModelList(server.baseUrl, server.apiKey, server.keyEnvHint);
         if (!result.ok) {
           warn(`[${server.name}] ${result.error}`);
+          return [];
+        }
+        if (!result.validCatalog) {
+          warn(`[${server.name}] /v1/models response had no data array; roster may be stale or empty.`);
           return [];
         }
         const bucket = buckets[server.name] ?? {};
@@ -909,17 +929,17 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
 
       }
 
-      // Buckets for servers not configured in this environment (a LAN entry
-      // removed from LEMONADE_LAN_SERVERS, or an env-less shell) can never be
-      // pruned: there is no catalog to check them against. Report instead of
-      // delete — the next run with the server configured prunes them properly,
-      // and an env-less shell must not destroy a still-valid bucket.
-      const orphaned = Object.keys(buckets).filter(
+      // Buckets and ladders for servers not configured in this environment
+      // (a LAN entry removed from LEMONADE_LAN_SERVERS, or an env-less shell)
+      // can never be pruned: there is no catalog to check them against. Report
+      // instead of delete — the next run with the server configured prunes them
+      // properly, and an env-less shell must not destroy still-valid data.
+      const orphaned = [...new Set([...Object.keys(buckets), ...Object.keys(ladders)])].filter(
         (name) => !servers.some((s) => s.name === name),
       );
       if (orphaned.length > 0) {
         ctx.ui.notify(
-          `lemonade-probe: buckets exist for servers not configured here: ${orphaned.join(", ")} — re-add the server and run /lemonade-probe to prune, or delete the bucket by hand.`,
+          `lemonade-probe: data exists for servers not configured here: ${orphaned.join(", ")} — re-add the server and run /lemonade-probe to prune, or delete the entries by hand.`,
           "info",
         );
       }
