@@ -1,8 +1,9 @@
 // omp extension: lemonade-server provider with capability-aware discovery.
 //
-// Registers one provider per lemonade server: "lemonade" for the local
-// instance (LEMONADE_BASE_URL, default http://localhost:13305) plus
-// "lemonade-<name>" for each entry of LEMONADE_LAN_SERVERS (0 or more, e.g.
+// Registers chat providers "lemonade" (local, LEMONADE_BASE_URL, default
+// http://localhost:13305) and "lemonade-<name>" (LAN), plus companion judge
+// providers "lemonade-judge" and "lemonade-<name>-judge" for each entry of
+// LEMONADE_LAN_SERVERS (0 or more, e.g.
 // "office=http://192.168.1.37:13305,kitchen=192.168.1.50"). Key-protected
 // servers authenticate with `Authorization: Bearer <key>`: lemonade gates its
 // regular API endpoints on a server-side LEMONADE_API_KEY. This extension
@@ -11,10 +12,14 @@
 // server. Each provider's fetchDynamicModels maps that server's /v1/models
 // `labels` onto omp model
 // metadata: the `reasoning` label onto a thinking effort ladder (off =>
-// reasoning_effort:"none"), `vision` onto image input, `chat` onto the roster
-// filter, and the reported-or-derived output cap onto maxTokens. One provider
-// per server keeps each discovery fetch inside omp's 15 s dynamic-model
-// timeout and namespaces model IDs (`lemonade-office/<id>`), so two servers
+// reasoning_effort:"none"), `vision` onto image input, `chat` onto the chat
+// roster filter, `classification` + `systemone` onto native `judge` models
+// (`nace-systemone` over `/v1/systemone`, with vision from the `vision` label,
+// an `mmproj` checkpoint, or the FLM recipe), and the
+// reported-or-derived output cap onto maxTokens. Chat and judge providers are
+// separate because their endpoint roots differ. Each discovery fetch stays
+// inside omp's 15 s dynamic-model timeout and namespaces model IDs
+// (`lemonade-office/<id>` and `lemonade-office-judge/<id>`), so two servers
 // hosting the same model never collide. Models that reason without the
 // `reasoning` label are tracked per server in the gitignored
 // extra-reasoning.local.json next to this file; run /lemonade-probe inside omp
@@ -55,8 +60,10 @@ const lanKeyEnvName = (name: string): string =>
 interface LemonadeServer {
   /** Key in extra-reasoning.local.json and /lemonade-probe argument. */
   name: string;
-  /** omp provider name: `lemonade` (local) or `lemonade-<name>` (LAN). */
+  /** omp chat provider name: `lemonade` (local) or `lemonade-<name>` (LAN). */
   provider: string;
+  /** Companion omp judge provider name. */
+  judgeProvider: string;
   baseUrl: string;
   /** Client credential sent as `Authorization: Bearer <key>` when set. */
   apiKey?: string;
@@ -125,6 +132,7 @@ function parseLanServers(warn: (message: string) => void): LemonadeServer[] {
     servers.push({
       name,
       provider: `lemonade-${name}`,
+      judgeProvider: `lemonade-${name}-judge`,
       baseUrl,
       apiKey: readEnvKey(lanKeyEnvName(name)),
       keyEnvHint: lanKeyEnvName(name),
@@ -187,6 +195,9 @@ function resolveMaxTokens(entry: LemonadeModelEntry, contextWindow: number): num
 interface LemonadeModelEntry {
   id: string;
   labels?: string[];
+  recipe?: string;
+  checkpoints?: Record<string, unknown>;
+  checkpoint_status?: Array<{ type?: unknown; present?: unknown }>;
   context_length?: number;
   max_context_window?: number;
   // Emitted together, and only for `cloud`-recipe models (see resolveMaxTokens).
@@ -342,8 +353,45 @@ async function fetchModelList(
   }
 }
 
-const isChat = (m: LemonadeModelEntry): boolean => m.labels?.includes("chat") ?? false;
+// Lemonade serves POST /v1/systemone only for llamacpp/flm models carrying
+// both `classification` and `systemone` labels (missing either is a 400 before
+// load). Proxies that omit `recipe` are allowed through; unsupported explicit
+// recipes are skipped. Chat and SystemOne rows are mutually exclusive so a
+// catalog entry never produces duplicate provider/id rows.
+const isSystemOne = (m: LemonadeModelEntry): boolean =>
+  (m.labels?.includes("systemone") ?? false) &&
+  (m.labels?.includes("classification") ?? false) &&
+  (m.recipe === undefined || m.recipe === "llamacpp" || m.recipe === "flm");
+const isChat = (m: LemonadeModelEntry): boolean =>
+  (m.labels?.includes("chat") ?? false) && !isSystemOne(m);
 const hasReasoningLabel = (m: LemonadeModelEntry): boolean => m.labels?.includes("reasoning") ?? false;
+
+// Vision capability for SystemOne models. Custom /v1/pull registrations often
+// omit the `vision` label even when registered with a multimodal projector,
+// so derive image input from:
+// 1. explicit `vision` label,
+// 2. the FLM recipe (SystemOne-gated FLM decision models read images without mmproj),
+// 3. an `mmproj` checkpoint whose status (when reported) is present.
+function hasSystemOneVision(m: LemonadeModelEntry): boolean {
+  if (m.labels?.includes("vision")) return true;
+  if (m.recipe === "flm") return true;
+  if (Array.isArray(m.checkpoint_status)) {
+    const mmprojStatus = m.checkpoint_status.find(
+      (entry) => typeof entry === "object" && entry !== null && entry.type === "mmproj",
+    );
+    if (mmprojStatus !== undefined) {
+      if (mmprojStatus.present === false) return false;
+      if (mmprojStatus.present === true) return true;
+    }
+  }
+  return (
+    m.checkpoints !== null &&
+    typeof m.checkpoints === "object" &&
+    !Array.isArray(m.checkpoints) &&
+    typeof m.checkpoints.mmproj === "string" &&
+    m.checkpoints.mmproj.trim() !== ""
+  );
+}
 
 // The ladder advertised when a model's chat template has not been probed:
 // omp's canonical middle rungs. Some templates implement only part of it —
@@ -404,6 +452,34 @@ function mapModel(
           compat: { reasoningDisableMode: "none-effort" as const },
         }
       : {}),
+  };
+}
+
+// Map one Lemonade SystemOne catalog entry onto an omp native `judge` model.
+// Lemonade's POST /v1/systemone expects the standard System One body with
+// optional top-level `images` data URLs, which matches omp's `nace-systemone`
+// adapter (unlike `typesafe`'s assets + TypeSafe-Danger-Zone-Images format).
+// The companion judge provider supplies the server root, so the adapter's
+// `/v1/systemone` suffix produces Lemonade's decision endpoint.
+// Custom registrations can omit context metadata; use a conservative 32K
+// decision-model window rather than the chat default of 128K.
+const SYSTEMONE_DEFAULT_CONTEXT = 32_768;
+function mapSystemOneModel(m: LemonadeModelEntry) {
+  const context =
+    positiveInt(m.context_length) ??
+    positiveInt(m.max_context_window) ??
+    SYSTEMONE_DEFAULT_CONTEXT;
+  const vision = hasSystemOneVision(m);
+  return {
+    id: m.id,
+    name: m.id,
+    api: "nace-systemone" as const,
+    kind: "judge" as const,
+    reasoning: false,
+    input: ["text" as const, ...(vision ? (["image"] as const) : [])],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: context,
+    maxTokens: resolveMaxTokens(m, context),
   };
 }
 
@@ -670,6 +746,7 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
     {
       name: LOCAL_SERVER_NAME,
       provider: "lemonade",
+      judgeProvider: "lemonade-judge",
       baseUrl: LOCAL_BASE_URL,
       apiKey: LOCAL_API_KEY,
       keyEnvHint: "LEMONADE_API_KEY (or LEMONADE_ADMIN_API_KEY)",
@@ -683,7 +760,26 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
   const dir = realpathSync(dirname(fileURLToPath(import.meta.url)));
   const { buckets, ladders } = loadExtraReasoning(dir, warn);
 
+  const chatProviderNames = new Set<string>();
   for (const server of servers) {
+    chatProviderNames.add(server.provider);
+  }
+
+  for (const server of servers) {
+    const apiKey = server.apiKey ?? "LEMONADE_API_KEY_PLACEHOLDER";
+    const fetchCatalogEntries = async (): Promise<LemonadeModelEntry[] | undefined> => {
+      const result = await fetchModelList(server.baseUrl, server.apiKey, server.keyEnvHint);
+      if (!result.ok) {
+        warn(`[${server.name}] ${result.error}`);
+        return undefined;
+      }
+      if (!result.validCatalog) {
+        warn(`[${server.name}] /v1/models response had no data array; roster may be stale or empty.`);
+        return undefined;
+      }
+      return result.entries;
+    };
+
     pi.registerProvider(server.provider, {
       baseUrl: `${server.baseUrl}/v1`,
       api: "openai-completions",
@@ -691,23 +787,33 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
       // Keyless servers (the common case) get a harmless placeholder that
       // lemonade ignores; a configured key is passed literally — per omp's
       // extension docs a registered apiKey overrides any stored /login
-      // credential, and the openai-completions transport sends it as
+      // credential, and both chat and judgment transports send it as
       // `Authorization: Bearer <key>`.
-      apiKey: server.apiKey ?? "LEMONADE_API_KEY_PLACEHOLDER",
+      apiKey,
       fetchDynamicModels: async () => {
-        const result = await fetchModelList(server.baseUrl, server.apiKey, server.keyEnvHint);
-        if (!result.ok) {
-          warn(`[${server.name}] ${result.error}`);
-          return [];
-        }
-        if (!result.validCatalog) {
-          warn(`[${server.name}] /v1/models response had no data array; roster may be stale or empty.`);
-          return [];
-        }
+        const entries = await fetchCatalogEntries();
+        if (entries === undefined) return [];
         const bucket = buckets[server.name] ?? {};
-        return result.entries
+        return entries
           .filter(isChat)
           .map((m) => mapModel(m, bucket, ladders[server.name]?.[m.id]));
+      },
+    });
+
+    if (chatProviderNames.has(server.judgeProvider)) {
+      warn(`lemonade-provider: skipping SystemOne provider "${server.judgeProvider}" for ${server.name}; provider name collision.`);
+      continue;
+    }
+    pi.registerProvider(server.judgeProvider, {
+      baseUrl: server.baseUrl,
+      api: "nace-systemone",
+      apiKey,
+      fetchDynamicModels: async () => {
+        const entries = await fetchCatalogEntries();
+        if (entries === undefined) return [];
+        return entries
+          .filter(isSystemOne)
+          .map((m) => mapSystemOneModel(m));
       },
     });
   }
@@ -785,12 +891,12 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
         const bucket = (buckets[server.name] ??= {});
         const ladderBucket = (ladders[server.name] ??= {});
 
-        // Drop stale keys: a model removed from the server drops out of the
-        // /v1/models catalog, so any local entry whose ID is now absent is
-        // dead weight. Prune first so removal is tracked even when nothing
-        // new is to be probed. Only this server's maps are touched: the same
-        // model ID on another server keeps its own verdict and ladder.
-        const onServer = new Set(result.entries.map((m) => m.id));
+        // Drop stale keys: a model removed from the chat catalog, or
+        // re-registered as SystemOne, drops out of the chat roster. Prune first
+        // so removal is tracked even when nothing new is to be probed. Only
+        // this server's maps are touched: the same model ID on another server
+        // keeps its own verdict and ladder.
+        const onServer = new Set(result.entries.filter(isChat).map((m) => m.id));
         const staleIds = Object.keys(bucket).filter((id) => !onServer.has(id));
         for (const id of staleIds) delete bucket[id];
         // Effort ladders are pruned by the same rule: a learned ladder for a
@@ -807,7 +913,29 @@ export default function lemonadeProvider(pi: ExtensionAPI) {
             staleLadders.length > 0 ? `${staleLadders.length} effort ladder(s)` : "",
           ].filter((part) => part !== "");
           ctx.ui.notify(
-            `lemonade-probe [${server.name}]: removed stale ${parts.join(" and ")} for model(s) no longer on the server.`,
+            `lemonade-probe [${server.name}]: removed stale ${parts.join(" and ")} for model(s) no longer on the chat roster.`,
+            "info",
+          );
+        }
+
+        const systemOneModels = result.entries.filter(isSystemOne);
+        if (systemOneModels.length > 0) {
+          // A chat ID re-registered as SystemOne needs both cached rosters
+          // refreshed: chat state is pruned and the judge row is new.
+          if (
+            (staleIds.length > 0 || staleLadders.length > 0) &&
+            !chatProviderNames.has(server.judgeProvider)
+          ) {
+            touchedProviders.add(server.judgeProvider);
+          }
+          const summary = systemOneModels
+            .map((m) => `${m.id}${hasSystemOneVision(m) ? " (vision)" : ""}`)
+            .join(", ");
+          const judgeStatus = chatProviderNames.has(server.judgeProvider)
+            ? `judge provider ${server.judgeProvider} skipped due to name collision`
+            : `registered as judge models on ${server.judgeProvider}`;
+          ctx.ui.notify(
+            `lemonade-probe [${server.name}]: detected ${systemOneModels.length} SystemOne decision model(s): ${summary} — ${judgeStatus}; skipped by chat reasoning probes.`,
             "info",
           );
         }

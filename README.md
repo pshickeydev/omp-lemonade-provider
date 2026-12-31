@@ -1,7 +1,8 @@
 # omp-lemonade-provider
 
-An [omp](https://github.com/can1357/oh-my-pi) extension that registers a
-`lemonade` provider with capability-aware model discovery for
+An [omp](https://github.com/can1357/oh-my-pi) extension that registers `lemonade`
+chat providers and companion `lemonade-judge` / `lemonade-<name>-judge`
+providers with capability-aware model discovery for
 [Lemonade Server](https://github.com/lemonade-sdk/lemonade) (AMD's local LLM
 runtime), simultaneously for a local server plus any number of servers on the
 LAN.
@@ -17,7 +18,13 @@ limits — it ignores lemonade's `labels` array. This extension reads
   (`compat.reasoningDisableMode: "none-effort"`), which lemonade
   (llama.cpp-backed) treats as a hard reasoning-off request
 - `vision` label → image input
-- `chat` label → chat roster filter (non-chat entries are excluded)
+- `chat` label → chat roster filter (non-chat entries are excluded from chat
+  pickers)
+- `classification` + `systemone` labels → native `judge` models on companion
+  `lemonade-judge` / `lemonade-<name>-judge` providers over
+  `POST /v1/systemone` (`api: "nace-systemone"`), with vision derived from
+  `vision`, a present `mmproj` checkpoint, or the FLM recipe (see
+  [SystemOne decision models](#systemone-decision-models))
 - `context_length` → the effective context window: the loaded `ctx_size`, else
   the configured one, else `max_context_window`, else 128000
 - `max_output_tokens` / `max_completion_tokens` → output cap, when the server
@@ -55,17 +62,22 @@ Add LAN servers — 0 or more — as comma-separated `name=url` pairs:
 export LEMONADE_LAN_SERVERS="office=http://192.168.1.37:13305,kitchen=192.168.1.50"
 ```
 
-Each entry registers its own provider: `lemonade` for the local server,
-`lemonade-<name>` for each LAN entry, so models are selected as
-`lemonade/<id>`, `lemonade-office/<id>`, … and identically named models on
+Each entry registers a chat provider: `lemonade` for the local server and
+`lemonade-<name>` for each LAN entry, so chat models are selected as
+`lemonade/<id>`, `lemonade-office/<id>`, … . SystemOne models instead use
+companion judge providers: `lemonade-judge` locally and
+`lemonade-<name>-judge` for LAN entries (for example,
+`lemonade-office-judge/Clef-Flash-Vision`). Identically named models on
 different servers never collide. Names must match `[a-z][a-z0-9_-]*` (they
 become provider suffixes and `/lemonade-probe` selectors). A bare host gets
 `http://` and the lemonade default port `13305`, so `kitchen=192.168.1.50`
 works; a URL that names its own scheme keeps that scheme's default port
 (`https://lemon.lan` stays on 443), so give an explicit `:port` to override.
-Malformed or duplicate entries warn and are skipped. Each provider's
-discovery probes only its own server, so one down
-server degrades its own roster, not the others'.
+Malformed or duplicate entries warn and are skipped. If a LAN name makes a
+companion judge provider collide with another chat provider, that judge
+provider is skipped with a warning; rename the LAN entry. Each provider's
+discovery probes only its own server, so one down server degrades its own
+roster, not the others'.
 
 ### API keys (optional)
 
@@ -251,6 +263,43 @@ changing a checkpoint: the ladder is a property of the template the server
 loaded, not of the model ID. Default runs skip models whose ladder is already
 recorded.
 
+## SystemOne decision models
+
+Lemonade serves native decision/classification models (such as Cloudflare CLEF,
+Laya, Julia-1, and FLM d1/d3) at `POST /v1/systemone` when registered with both the
+`classification` and `systemone` labels. Discovery uses Lemonade's default
+downloaded-only `/v1/models` listing, so undownloaded catalog entries are not
+registered. Discovery registers these entries as
+omp `kind: "judge"` models on the companion judge provider using omp's
+`nace-systemone` adapter — keeping them out of chat pickers while making them
+selectable for `modelRoles.judge` (used by `find`, `prewalk`, `eval` `judge()`,
+auto-thinking, and git AI staging). For example, use
+`modelRoles.judge: lemonade-office-judge/Clef-Flash-Vision`:
+
+- **Endpoint roots:** Chat providers use `<server>/v1`; companion judge
+  providers use `<server>` (without `/v1`). Judge requests therefore hit
+  `POST <server>/v1/systemone` with the server's bearer key when configured.
+- **Context fallback:** When context metadata is absent, judge rows use a 32K
+  window rather than the chat default of 128K.
+- **Vision detection:** Custom `/v1/pull` registrations frequently omit the
+  `vision` label even with a multimodal projector attached. Image input is
+  advertised when any of these holds:
+  1. `labels` includes `vision`;
+  2. `recipe` is `flm` (SystemOne-gated FLM decision models read images
+     natively without an `mmproj` file);
+  3. `checkpoints.mmproj` is set (and `checkpoint_status`, when present, does
+     not mark `mmproj` as absent).
+- **`/lemonade-probe`:** SystemOne models do not serve `/v1/chat/completions`
+  and have no reasoning/effort ladder, so `/lemonade-probe` reports them in its
+  per-server summary and skips chat probing.
+- **Wire caveats:** omp's `nace-systemone` adapter matches Lemonade's top-level
+  `images: ["data:image/…;base64,…"]` format, enforces up to 8 PNG/JPEG/WebP
+  images (3 MB total), and replaces literal base64 media data URLs embedded
+  inside text `state`/`questions` with placeholders. Lemonade aliases (e.g.
+  `decision`) may not appear in `/v1/models` (observed on `user.*`
+  registrations), so select the model ID reported by `/v1/models` (e.g.
+  `lemonade-office-judge/Clef-Flash-Vision`).
+
 ## Output cap
 
 omp needs a per-model output cap (`maxTokens`), and lemonade reports one only
@@ -281,10 +330,13 @@ every request's cap to the room actually left
 
 ## Verification
 
-- `omp models find lemonade` — roster with thinking ladders on reasoners
-- `omp models find lemonade-<name>` — the same for a LAN server's roster
+- `omp models find lemonade` — chat roster with thinking ladders on reasoners
+- `omp models find lemonade-<name>` — the same for a LAN server's chat roster
+- `omp models --kind judge lemonade-judge` / `lemonade-<name>-judge` —
+  discovered SystemOne judge models
 - `omp -p --model lemonade/<id> --thinking high "Reply with exactly: ok"`
 - `omp -p --model lemonade-<name>/<id> "Reply with exactly: ok"`
+- `modelRoles.judge: lemonade-<name>-judge/<id>` — native SystemOne judgments
 
 ## Notes and limitations
 
@@ -296,7 +348,8 @@ every request's cap to the room actually left
   TTL or always-refetch option to shorten it. So models you download on the
   lemonade server after the last refresh do not appear in `omp models` or
   model pickers until the snapshot expires or you run `omp models refresh
-  lemonade-<name>` (bare `omp models refresh` refreshes every provider).
+  lemonade-<name>` for chat or `omp models refresh lemonade-<name>-judge` for
+  SystemOne models (bare `omp models refresh` refreshes every provider).
   The tell: `/lemonade-probe` reads the server live, so it can probe or prune
   models that `omp models` does not list — that gap means the cache is stale,
   not that discovery failed. Note the refresh runs out-of-process: a session
